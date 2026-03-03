@@ -22,6 +22,7 @@ along with wlgamma. If not, see <https://www.gnu.org/licenses/>.
 #include <string.h>
 #include <signal.h>
 #include <errno.h>
+#include <poll.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -43,6 +44,7 @@ static struct wl_output** outputs = NULL;
 static char** output_names = NULL;
 static struct zwlr_gamma_control_manager_v1* gamma_control_manager = NULL;
 static struct zwlr_gamma_control_v1* gamma_control = NULL;
+static int sig_pipefd[2];
 static int quit = 0;
 static uint32_t gamma_size = 0;
 static int shm_fd = -1;
@@ -198,7 +200,10 @@ static const struct zwlr_gamma_control_v1_listener gamma_control_listener = {
 
 static void on_interrupt(int sig)
 {
-    quit = 1;
+    if (write(sig_pipefd[1], &sig, sizeof sig) == -1 && errno != EAGAIN)
+    {
+        // This is unfortunate.
+    }
 }
 
 static uint32_t gamma_table_size()
@@ -257,7 +262,6 @@ static int display_outputs()
     registry = wl_display_get_registry(display);
     wl_registry_add_listener(registry, &registry_listener, NULL);
     wl_display_roundtrip(display);
-    wl_display_roundtrip(display);
 
     if (output_count == 0)
     {
@@ -272,6 +276,83 @@ static int display_outputs()
     return 0;
 }
 
+int display_dispatch(struct wl_display* display)
+{
+    if (wl_display_prepare_read(display) == -1)
+        return wl_display_dispatch_pending(display);
+
+    struct pollfd pollfds[2];
+    pollfds[0].fd = wl_display_get_fd(display);
+    pollfds[1].fd = sig_pipefd[0];
+    pollfds[0].events = POLLOUT;
+    // If we hit EPIPE we might have hit a protocol error. Continue reading
+    // so that we can see what happened.
+    while (wl_display_flush(display) == -1 && errno != EPIPE)
+    {
+        if (errno != EAGAIN)
+        {
+            wl_display_cancel_read(display);
+            return -1;
+        }
+
+        // We only poll wayland fd here
+        while (poll(pollfds, 1, -1) == -1)
+        {
+            if (errno != EINTR)
+            {
+                wl_display_cancel_read(display);
+                return -1;
+            }
+        }
+    }
+
+    pollfds[0].events = pollfds[1].events = POLLIN;
+    while (poll(pollfds, 2, -1) == -1)
+    {
+        if (errno != EINTR)
+        {
+            wl_display_cancel_read(display);
+            return -1;
+        }
+    }
+
+    if (pollfds[1].revents & POLLIN)
+    {
+        int signal;
+        int res = read(sig_pipefd[0], &signal, sizeof signal);
+        if (res == -1)
+        {
+            if (errno != EAGAIN)
+            {
+                return -1;
+            }
+        }
+        else if (res != sizeof signal)
+        {
+            fprintf(stderr, "Could not read full signal ID\n");
+            return -1;
+        }
+
+        if (signal == SIGINT)
+        {
+            quit = 1;
+        }
+    }
+
+    if ((pollfds[0].revents & POLLIN) == 0)
+    {
+        wl_display_cancel_read(display);
+        return 0;
+    }
+
+    if (wl_display_read_events(display) == -1)
+    {
+        return -1;
+    }
+
+    return wl_display_dispatch_pending(display);
+}
+
 int main(int argc, char** argv)
 {
     int result;
@@ -281,7 +362,32 @@ int main(int argc, char** argv)
     float gamma = 1;
     char* end_pointer;
 
-    signal(SIGINT, on_interrupt);
+    // Setup signal handler
+    struct sigaction signal_action = {
+        .sa_handler = on_interrupt,
+        .sa_flags = 0,
+    };
+    if (pipe(sig_pipefd) == -1)
+    {
+        fprintf(stderr, "Could not create signal pipe fd: %s\n", strerror(errno));
+        retcode = 1;
+        goto end;
+    }
+    int sigfd_rflag = fcntl(sig_pipefd[0], F_GETFL);
+    int sigfd_wflag = fcntl(sig_pipefd[1], F_GETFL);
+    if (sigfd_rflag == -1 || fcntl(sig_pipefd[0], F_SETFL, sigfd_rflag | O_NONBLOCK) == -1 ||
+        sigfd_wflag == -1 || fcntl(sig_pipefd[1], F_SETFL, sigfd_wflag | O_NONBLOCK) == -1)
+    {
+        fprintf(stderr, "Could not set nonblock on signal pipe: %s\n", strerror(errno));
+        retcode = 1;
+        goto end;
+    }
+    if (sigaction(SIGINT, &signal_action, NULL) == -1)
+    {
+        fprintf(stderr, "Signal registration failed.\n");
+        retcode = 1;
+        goto end;
+    }
 
     for (int i = 0; i < channel_count; i++)
     {
@@ -402,8 +508,6 @@ int main(int argc, char** argv)
         goto end;
     }
 
-    wl_display_roundtrip(display);
-
     gamma_control = zwlr_gamma_control_manager_v1_get_gamma_control(gamma_control_manager, outputs[output_index]);
 
     if (!gamma_control)
@@ -463,9 +567,8 @@ int main(int argc, char** argv)
 
     zwlr_gamma_control_v1_set_gamma(gamma_control, shm_fd);
 
-    while (!quit)
+    while (!quit && display_dispatch(display) != -1)
     {
-        quit |= wl_display_roundtrip(display) == -1;
     }
 
 end:
